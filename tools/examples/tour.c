@@ -423,6 +423,11 @@ long fs_read_file(const char *name, unsigned char *dst, unsigned long max_len) {
     return (long)size;
 }
 
+// Delete marks an entry with a 0x01 tombstone, as required by the BMFS spec.
+// Note: the stock BareMetal monitor's `dir` command does not skip 0x01
+// entries and sends that byte to the screen, which clears the display and
+// leaves a truncated file name. The tour does not call this function; use the
+// host `bmfs list` utility to see files after a tombstone.
 int fs_delete_file(const char *name) {
     if (!fs_init())
         return -1;
@@ -655,15 +660,7 @@ int main(void) {
         print_str("---\n");
     }
 
-    if (strlen(fname) > 0 && fname[0] == 'T' && fname[1] == 'O' &&
-        fname[2] == 'U' && fname[3] == 'R') {
-        print_str("Deleting temporary TOUR.TXT... ");
-        rc = fs_delete_file(fname);
-        if (rc == 0)
-            puts("ok");
-        else
-            puts("failed");
-    }
+    print_str("The file is left on BMFS so you can load it in edit.app.\n");
 
     // [5] System calls
     puts("\n[5] System information through b_system()");

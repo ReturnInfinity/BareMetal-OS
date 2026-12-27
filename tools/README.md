@@ -115,6 +115,14 @@ It auto-detects the standard hybrid disk layout (BMFS at sector 32768, i.e. 128 
 and standalone BMFS volumes at sector 0. File extents are allocated in contiguous
 2 MiB blocks.
 
+Note: deleting a file marks its directory entry with `0x01`, per the BMFS spec.
+The stock BareMetal monitor `dir` command does not skip `0x01` entries and sends
+that byte to the screen, which clears the display (and shows the remaining name
+bytes without the first character). This is a monitor display bug, not disk
+corruption; use the host `bmfs` utility (`./sys/bmfs disk.img list`) to inspect
+the directory accurately. The tour leaves its created file in place to avoid
+this monitor issue.
+
 ## Kernel Write Fix
 
 The upstream VirtIO block driver used a malformed descriptor for disk writes (the
