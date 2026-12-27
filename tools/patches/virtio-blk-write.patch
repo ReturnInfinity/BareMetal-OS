@@ -1,0 +1,23 @@
+--- a/src/drivers/nvs/virtio-blk.asm
++++ b/src/drivers/nvs/virtio-blk.asm
+@@ -263,6 +263,10 @@
+ 	mov eax, ecx			; Number of bytes
+ 	stosd
+ 	mov ax, VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE
++	cmp bl, 2				; Read opcode?
++	je .set_data_flags
++	mov ax, VIRTQ_DESC_F_NEXT
++.set_data_flags:
+ 	stosw				; 16-bit Flags
+ 	add rdi, 2			; Skip Next as it is pre-populated
+ 
+@@ -279,8 +283,7 @@
+ 	mov edi, header
+ 	; BareMetal I/O opcode for Read is 2, Write is 1
+ 	; Virtio-blk I/O opcode for Read is 0, Write is 1
+-	; FIXME: Currently we just clear bit 1.
+-	btc bx, 1
++	and bx, 1				; Convert to a Virtio-blk opcode
+ 	mov eax, ebx
+ 	stosd				; type
+ 	xor eax, eax

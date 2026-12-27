@@ -93,7 +93,7 @@ cmd=( qemu-system-x86_64
 if [ "x$APPS" = x ]; then
 	APPS="hello.app sysinfo.app systest.app"
 	if [ "$(uname)" != "Darwin" ]; then
-		APPS="$APPS helloc.app raytrace.app cube3d.app"
+		APPS="$APPS helloc.app raytrace.app cube3d.app edit.app cc.app hello.c"
 	fi
 fi
 # see if BMFS_SIZE was defined for custom disk sizes
@@ -222,18 +222,55 @@ function build_dir {
 	cd "$EXEC_DIR"
 }
 
+# Build the BareMetal kernel from a temporary copy with required fixes applied.
+# The upstream clone in src/BareMetal is left untouched.
+function build_baremetal_kernel {
+	local patch_file="$EXEC_DIR/tools/patches/virtio-blk-write.patch"
+	local source_dir="$EXEC_DIR/src/BareMetal"
+	if [ -f "$patch_file" ] && grep -q 'btc bx, 1' "$source_dir/src/drivers/nvs/virtio-blk.asm" 2>/dev/null; then
+		local temp_dir
+		temp_dir="$(mktemp -d "${TMPDIR:-/tmp}/baremetal-kernel.XXXXXX")"
+		cp -a "$source_dir" "$temp_dir/BareMetal"
+		if patch -s -p1 -d "$temp_dir/BareMetal" < "$patch_file"; then
+			build_dir "$temp_dir/BareMetal"
+		else
+			echo "Warning - failed to patch virtio-blk writes; building unpatched kernel"
+			build_dir "$source_dir"
+		fi
+		rm -rf "$temp_dir"
+	else
+		build_dir "$source_dir"
+	fi
+}
+
+function build_tools {
+	if [ "$(uname)" = "Darwin" ]; then
+		return
+	fi
+	if [ -x "$EXEC_DIR/tools/build.sh" ]; then
+		"$EXEC_DIR/tools/build.sh" "$OUTPUT_DIR"
+	fi
+}
+
 # Build the source code and create the software files
 function baremetal_build {
 	baremetal_src_check
 	echo -n "Assembling source code... "
 	build_dir "src/Pure64"
-	build_dir "src/BareMetal"
+	build_baremetal_kernel
 	build_dir "src/BareMetal-Monitor"
 	build_dir "src/BMFS"
 	build_dir "src/BareMetal-Demo"
 	echo "OK"
 
 	init_imgs $BMFS_SIZE
+
+	# Build on-device development tools
+	if [ "$(uname)" != "Darwin" ]; then
+		echo -n "Building on-device tools... "
+		build_tools
+		echo "OK"
+	fi
 
 	cd "$OUTPUT_DIR"
 
@@ -457,6 +494,13 @@ function baremetal_app {
 	fi
 }
 
+function baremetal_tools {
+	baremetal_sys_check
+	echo -n "Building on-device tools... "
+	build_tools
+	echo "OK"
+}
+
 function baremetal_help {
 	echo "BareMetal-OS Script"
 	echo "Available commands:"
@@ -466,6 +510,7 @@ function baremetal_help {
 	echo "build    - Build source code"
 	echo "install  - Install binary to disk image"
 	echo "demos    - Install demos to disk image"
+	echo "tools    - Build the on-device editor and C compiler"
 	echo "run      - Run the OS via QEMU"
 	echo "run-uefi - Run the OS via QEMU in UEFI mode"
 	echo "run-2    - Run a second instance of BareMetal for network testing"
@@ -514,6 +559,8 @@ elif [ $# -eq 1 ]; then
 		baremetal_run_netclient
 	elif [ "$1" == "demos" ]; then
 		baremetal_install_demos
+	elif [ "$1" == "tools" ]; then
+		baremetal_tools
 	elif [ "$1" == "vdi" ]; then
 		baremetal_vdi
 	elif [ "$1" == "vmdk" ]; then
