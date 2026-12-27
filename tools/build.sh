@@ -32,7 +32,8 @@ ld -T "$COMMON/app.ld" -o "$OUT/cc.app" \
 	"$BUILD/baremetal.o" "$BUILD/bmfs.o"
 
 cp "$ROOT/examples/hello.c" "$OUT/hello.c"
+cp "$ROOT/examples/tour.c" "$OUT/tour.c"
 
 echo "Built $OUT/edit.app ($(wc -c < "$OUT/edit.app") bytes)"
 echo "Built $OUT/cc.app ($(wc -c < "$OUT/cc.app") bytes)"
-echo "Copied $OUT/hello.c"
+echo "Copied $OUT/hello.c and $OUT/tour.c"

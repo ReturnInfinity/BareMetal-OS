@@ -7,6 +7,8 @@ This directory contains a small development toolset that runs inside BareMetal O
 - `common/` - shared freestanding runtime, BareMetal syscall wrappers, and a BMFS API
   (`bmfs_init`, `bmfs_list`, `bmfs_stat`, `bmfs_read`, `bmfs_write`, `bmfs_delete`).
 - `examples/hello.c` - sample C source that uses `puts` and `b_output`.
+- `examples/tour.c` - single-file interactive capability tour: printing, types,
+  loops, pointers, keyboard input, system calls, and BMFS file read/write/list/delete.
 
 ## Building
 
@@ -18,8 +20,12 @@ The normal setup/build scripts build the tools into `sys/`:
 ./baremetal.sh tools      # rebuild only edit.app, cc.app, and hello.c
 ```
 
-The default `APPS` list includes `edit.app`, `cc.app`, and `hello.c`, so a normal
-`setup` installs them on the BMFS disk images.
+The default `APPS` list includes `edit.app`, `cc.app`, `hello.c`, and `tour.c`,
+so a normal `setup` installs them on the BMFS disk images.
+
+To try the compiler feature tour, run `cc.app`, compile `tour.c`, then load and run
+`tour.app`. The tour is interactive and demonstrates output, types, arrays,
+pointers, functions, keyboard input, system calls, and BMFS file I/O.
 
 Tools can also be built directly:
 
