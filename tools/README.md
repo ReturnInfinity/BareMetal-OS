@@ -35,6 +35,10 @@ Tools can also be built directly:
 
 The build uses GCC and `ld` with `common/app.ld`. Tool binaries are flat x86-64
 images linked at `0xFFFF800000000000`, matching the BareMetal monitor's load address.
+The BMFS volume capacity is set from `BMFS_SIZE` (default 128 MiB = 64 blocks) and
+is compiled into `bmfs.o` as `BMFS_VOLUME_BLOCKS`. The same value is written into
+the installed `tour.c` so its file allocator matches custom-sized volumes; pass
+`BMFS_VOLUME_BLOCKS=N` to override the block count directly.
 
 ## Using the Tools
 

@@ -8,6 +8,8 @@ u8 b_input(void) {
 }
 
 void b_output(const char *str, u64 nbr) {
+	if (nbr == 0)
+		return;
 	__asm__ volatile ("call *0x00100018" : : "S"(str), "c"(nbr) : "memory");
 }
 

@@ -244,7 +244,8 @@ int main(void) {
 
 	bmfs_entry_t entry;
 	text_len = 0;
-	if (bmfs_stat(filename, &entry) == BMFS_OK) {
+	int stat_rc = bmfs_stat(filename, &entry);
+	if (stat_rc == BMFS_OK) {
 		u64 read_len = 0;
 		if (entry.size >= EDIT_MAX) {
 			con_puts("File is too large for this editor (max 256 KiB).\n");
@@ -257,6 +258,9 @@ int main(void) {
 		}
 		text_len = read_len;
 		text_buf[text_len] = 0;
+	} else if (stat_rc != BMFS_ERR_NOT_FOUND) {
+		con_puts("Unable to access file.\n");
+		return 1;
 	}
 	cursor = 0;
 	dirty = 0;

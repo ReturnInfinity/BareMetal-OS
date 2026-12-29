@@ -31,13 +31,16 @@ char g_letter = 'A';
 int g_squares[8];
 
 unsigned char line_buf[160];
-unsigned char name_buf[80];
+unsigned char name_buf[160];
 unsigned char file_buf[4096];
 unsigned char read_buf[4096];
 unsigned char fs_dir[4096];
 unsigned char fs_io[4096];
 
 unsigned long fs_offset = 0;
+// Number of 2 MiB blocks in the BMFS volume. Set to match BMFS_SIZE / 2
+// (the default 128 MiB image has 64 blocks).
+unsigned long fs_total_blocks = 64;
 int fs_ready = 0;
 
 // ---------------------------------------------------------------------------
@@ -296,9 +299,9 @@ int fs_block_used(int block, int skip_slot) {
 
 int fs_find_free_blocks(int need, int skip_slot) {
     int start = 1;
-    // 64 blocks total on the default 128 MiB image; block 0 is the
-    // superblock/directory and block 63 is reserved, so data is 1..62.
-    while (start + need <= 62) {
+    // Block 0 is the superblock/directory and the last block is reserved,
+    // so a valid extent [start, start + need) must end before fs_total_blocks.
+    while ((unsigned long)(start + need) < fs_total_blocks) {
         int ok = 1;
         int j = 0;
         while (j < need) {
@@ -328,7 +331,7 @@ int fs_write_file(const char *name, const unsigned char *data,
     unsigned long blocks = (size + 2097151) / 2097152;
     if (blocks == 0)
         blocks = 1;
-    if (blocks > 62)
+    if (fs_total_blocks < 3 || blocks > fs_total_blocks - 2)
         return -3;
 
     unsigned long start = 0;
@@ -656,7 +659,8 @@ int main(void) {
         print_str("Read back ");
         print_unsigned((unsigned long)got);
         print_str(" bytes:\n---\n");
-        print_str((const char *)read_buf);
+        if (got > 0)
+            b_output((const char *)read_buf, (unsigned long)got);
         print_str("---\n");
     }
 

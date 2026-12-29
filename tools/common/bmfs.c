@@ -24,7 +24,7 @@ static u8 io_buf[BMFS_SECTOR_SIZE];
 static u8 dir_buf[BMFS_SECTOR_SIZE];
 static u64 disk_offset = 0;
 static u64 disk_drive = 0;
-static u32 disk_blocks = BMFS_MAX_BLOCKS;
+static u32 disk_blocks = BMFS_VOLUME_BLOCKS;
 static int initialized = 0;
 
 static int valid_name(const char *name) {
@@ -213,7 +213,9 @@ int bmfs_init(void) {
 		return BMFS_OK;
 
 	disk_drive = 0;
-	disk_blocks = BMFS_MAX_BLOCKS;
+	disk_blocks = BMFS_VOLUME_BLOCKS;
+	if (disk_blocks < 3)
+		return BMFS_ERR_INVALID;
 
 	// Hybrid disk image used by baremetal.sh: BMFS begins at 128 MiB.
 	if (b_nvs_read(io_buf, HYBRID_OFFSET, 1, disk_drive) == 1 &&
@@ -300,7 +302,10 @@ int bmfs_read(const char *name, void *dst, u64 max_len, u64 *out_len) {
 		*out_len = de.size;
 	if (de.size > max_len)
 		return BMFS_ERR_TOO_BIG;
-	if (de.reserved_blocks == 0 || de.start_block < 1)
+	u64 limit = (u64)disk_blocks - 1;
+	if (de.start_block < 1 || de.start_block >= limit ||
+	    de.reserved_blocks == 0 || de.reserved_blocks > limit - de.start_block ||
+	    de.size > de.reserved_blocks * (u64)BMFS_BLOCK_SIZE)
 		return BMFS_ERR_IO;
 	return read_data(de.start_block, dst, de.size);
 }
@@ -320,14 +325,24 @@ int bmfs_write(const char *name, const void *data, u64 size) {
 	if (read_directory() != BMFS_OK)
 		return BMFS_ERR_IO;
 
-	need_blocks = (u32)((size + BMFS_BLOCK_SIZE - 1) / BMFS_BLOCK_SIZE);
-	if (need_blocks == 0)
-		need_blocks = 1;
+	u64 data_blocks = (u64)disk_blocks - 2;
+	if (disk_blocks < 3 || size > data_blocks * (u64)BMFS_BLOCK_SIZE)
+		return BMFS_ERR_TOO_BIG;
+	u64 need64 = size / BMFS_BLOCK_SIZE + (size % BMFS_BLOCK_SIZE != 0);
+	if (need64 == 0)
+		need64 = 1;
+	if (need64 > data_blocks || need64 > 0xFFFFFFFFULL)
+		return BMFS_ERR_TOO_BIG;
+	need_blocks = (u32)need64;
 
 	slot = find_slot(name);
 	if (slot >= 0) {
 		de = *directory_entry(slot);
-		if (de.reserved_blocks >= need_blocks && de.start_block >= 1) {
+		u64 limit = (u64)disk_blocks - 1;
+		int extent_ok = de.start_block >= 1 && de.start_block < limit &&
+		                de.reserved_blocks >= need_blocks &&
+		                de.reserved_blocks <= limit - de.start_block;
+		if (extent_ok) {
 			start_block = de.start_block;
 			need_blocks = (u32)de.reserved_blocks;
 		} else {

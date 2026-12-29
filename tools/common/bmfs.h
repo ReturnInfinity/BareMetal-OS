@@ -25,7 +25,13 @@
 #define BMFS_MAX_FILES     64
 #define BMFS_BLOCK_SIZE    (2u * 1024u * 1024u)
 #define BMFS_SECTOR_SIZE   4096u
-#define BMFS_MAX_BLOCKS    64u   // default disk size: 128 MiB
+// Number of 2 MiB blocks in the BMFS volume (block 0 is metadata and the
+// last block is reserved, so usable data blocks are 1 .. BMFS_VOLUME_BLOCKS-2).
+// The build system sets this from BMFS_SIZE; override with -DBMFS_VOLUME_BLOCKS=N.
+#ifndef BMFS_VOLUME_BLOCKS
+#define BMFS_VOLUME_BLOCKS 64u   // default disk size: 128 MiB
+#endif
+#define BMFS_MAX_BLOCKS    BMFS_VOLUME_BLOCKS
 
 typedef struct {
 	char name[32];

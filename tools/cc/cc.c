@@ -35,12 +35,15 @@ enum {
 	TK_SHL, TK_SHR, TK_AND_AND, TK_OR_OR, TK_ELLIPSIS
 };
 
+enum { LT_NONE = 0, LT_INT, LT_UINT, LT_LONG, LT_ULONG };
+
 typedef struct Token {
 	int kind;
 	int line;
 	int len;
 	const char *ptr;
 	u64 val;
+	int lit_type;
 } Token;
 
 // ---------------------------------------------------------------------------
@@ -63,12 +66,14 @@ static Type ty_int = { TY_INT, 4, 0, 0, 0 };
 static Type ty_uint = { TY_INT, 4, 1, 0, 0 };
 static Type ty_long = { TY_LONG, 8, 0, 0, 0 };
 static Type ty_ulong = { TY_LONG, 8, 1, 0, 0 };
+static Type ty_oom_ptr = { TY_PTR, 8, 1, &ty_int, 0 };
+static Type ty_oom_array = { TY_ARRAY, 1, 0, &ty_int, 1 };
 
 static Type *ptr_to(Type *base) {
-	Type *t = (Type *)0;
-	// Allocate from arena declared below via small forward helper.
 	extern void *cc_arena_alloc(u64 size);
-	t = (Type *)cc_arena_alloc(sizeof(Type));
+	Type *t = (Type *)cc_arena_alloc(sizeof(Type));
+	if (!t)
+		return &ty_oom_ptr;
 	t->kind = TY_PTR;
 	t->size = 8;
 	t->is_unsigned = 1;
@@ -80,6 +85,8 @@ static Type *ptr_to(Type *base) {
 static Type *array_of(Type *base, int len) {
 	extern void *cc_arena_alloc(u64 size);
 	Type *t = (Type *)cc_arena_alloc(sizeof(Type));
+	if (!t)
+		return &ty_oom_array;
 	t->kind = TY_ARRAY;
 	t->size = base->size * len;
 	t->is_unsigned = base->is_unsigned;
@@ -206,14 +213,17 @@ typedef struct Fixup {
 static Fixup fixups[CC_MAX_FIXUPS];
 static int fixup_count;
 
+static void set_error(const char *msg);
+
 void *cc_arena_alloc(u64 size) {
+	if (size > CC_ARENA_SIZE - 8) {
+		set_error("compiler out of memory");
+		return 0;
+	}
 	size = (size + 7) & ~7ULL;
-	if (arena_used + size > CC_ARENA_SIZE) {
-		if (!had_error) {
-			strcpy(err_buf, "compiler out of memory");
-			had_error = 1;
-		}
-		return arena; // keep running with harmless memory
+	if (size > CC_ARENA_SIZE - arena_used) {
+		set_error("compiler out of memory");
+		return 0;
 	}
 	void *p = arena + arena_used;
 	arena_used += size;
@@ -286,6 +296,7 @@ static void add_token(int kind, int line, const char *ptr, int len, u64 val) {
 	t->ptr = ptr;
 	t->len = len;
 	t->val = val;
+	t->lit_type = LT_NONE;
 }
 
 static void lex_source(const char *src, u64 len) {
@@ -353,20 +364,85 @@ static void lex_source(const char *src, u64 len) {
 			u64 start = i;
 			u64 val = 0;
 			int base = 10;
+			int overflow = 0;
 			if (c == '0' && i + 1 < len && (src[i + 1] == 'x' || src[i + 1] == 'X')) {
 				i += 2; base = 16;
+				int digits = 0;
 				while (i < len && hex_val((u8)src[i]) >= 0) {
-					val = val * 16 + (u64)hex_val((u8)src[i]);
+					int d = hex_val((u8)src[i]);
+					if (val > (~0ULL - (u64)d) / 16) overflow = 1;
+					else val = val * 16 + (u64)d;
+					digits++;
+					i++;
+				}
+				if (digits == 0) {
+					set_error_line(line, "invalid hexadecimal constant");
+					return;
+				}
+			} else if (c == '0') {
+				base = 8;
+				i++;
+				while (i < len && src[i] >= '0' && src[i] <= '9') {
+					int d = (u8)src[i] - '0';
+					if (d >= base) {
+						set_error_line(line, "invalid digit in octal constant");
+						return;
+					}
+					if (val > (~0ULL - (u64)d) / 8) overflow = 1;
+					else val = val * 8 + (u64)d;
 					i++;
 				}
 			} else {
+				base = 10;
 				while (i < len && src[i] >= '0' && src[i] <= '9') {
-					val = val * (u64)base + (u64)(src[i] - '0');
+					int d = (u8)src[i] - '0';
+					if (val > (~0ULL - (u64)d) / 10) overflow = 1;
+					else val = val * 10 + (u64)d;
 					i++;
 				}
 			}
-			while (i < len && (src[i] == 'u' || src[i] == 'U' || src[i] == 'l' || src[i] == 'L')) i++;
+			int suffix_u = 0, suffix_l = 0, suffix_error = 0;
+			while (i < len) {
+				int sc = (u8)src[i];
+				if (sc == 'u' || sc == 'U') {
+					if (suffix_u) suffix_error = 1;
+					suffix_u = 1;
+					i++;
+				} else if (sc == 'l' || sc == 'L') {
+					suffix_l++;
+					if (suffix_l > 2) suffix_error = 1;
+					i++;
+				} else {
+					break;
+				}
+			}
+			if (suffix_error || (i < len && is_ident_char((u8)src[i]))) {
+				set_error_line(line, "invalid integer constant");
+				return;
+			}
+			if (overflow) {
+				set_error_line(line, "integer constant too large");
+				return;
+			}
+			int lit;
+			if (suffix_u && suffix_l) {
+				lit = LT_ULONG;
+			} else if (suffix_u) {
+				lit = (val <= 0xFFFFFFFFULL) ? LT_UINT : LT_ULONG;
+			} else if (suffix_l) {
+				lit = (val <= 0x7FFFFFFFFFFFFFFFULL) ? LT_LONG : LT_ULONG;
+			} else if (base == 10) {
+				if (val <= 0x7FFFFFFFULL) lit = LT_INT;
+				else if (val <= 0x7FFFFFFFFFFFFFFFULL) lit = LT_LONG;
+				else lit = LT_ULONG;
+			} else {
+				if (val <= 0x7FFFFFFFULL) lit = LT_INT;
+				else if (val <= 0xFFFFFFFFULL) lit = LT_UINT;
+				else if (val <= 0x7FFFFFFFFFFFFFFFULL) lit = LT_LONG;
+				else lit = LT_ULONG;
+			}
 			add_token(TK_NUM, line, src + start, (int)(i - start), val);
+			tokens[ntok - 1].lit_type = lit;
 			continue;
 		}
 		if (c == '\'') {
@@ -398,6 +474,7 @@ static void lex_source(const char *src, u64 len) {
 			if (i >= len || src[i] != '\'') { set_error_line(line, "character literal not terminated"); return; }
 			i++;
 			add_token(TK_NUM, line, src, 0, val);
+			tokens[ntok - 1].lit_type = LT_INT;
 			continue;
 		}
 		if (c == '"') {
@@ -541,7 +618,10 @@ static int is_type_start(int k) {
 }
 
 static char *copy_name(const Token *t) {
+	static char empty_name[1] = { 0 };
 	char *p = (char *)cc_arena_alloc((u64)t->len + 1);
+	if (!p)
+		return empty_name;
 	if (t->len) memcpy(p, t->ptr, (size_t)t->len);
 	p[t->len] = 0;
 	return p;
@@ -557,8 +637,13 @@ static int names_equal(const char *a, int alen, const char *b) {
 }
 
 static Symbol *new_symbol(const char *name, int len, int is_global) {
+	static Symbol oom_sym = { "", 0, &ty_int, &ty_long, 0, 0, 1, 0, 0, 0, 0, 0 };
 	Symbol *s = (Symbol *)cc_arena_alloc(sizeof(Symbol));
+	if (!s)
+		return &oom_sym;
 	s->name = (char *)cc_arena_alloc((u64)len + 1);
+	if (!s->name)
+		return &oom_sym;
 	memcpy(s->name, name, (size_t)len);
 	s->name[len] = 0;
 	s->name_len = len;
@@ -654,9 +739,15 @@ static Type *parse_array_suffix(Type *base) {
 }
 
 static Node *new_node(int kind, int line) {
+	static Node oom_node;
 	(void)line;
 	Node *n = (Node *)cc_arena_alloc(sizeof(Node));
+	if (!n) {
+		memset(&oom_node, 0, sizeof(oom_node));
+		n = &oom_node;
+	}
 	n->kind = kind;
+	n->type = &ty_int;
 	return n;
 }
 
@@ -688,25 +779,43 @@ static void append_node(Node **head, Node **tail, Node *n) {
 	*tail = n;
 }
 
+static Type *promote_type(Type *t) {
+	if (!t) return &ty_int;
+	t = decay_type(t);
+	if (t->kind == TY_CHAR)
+		return &ty_int;
+	return t;
+}
+
+static int type_rank(Type *t) {
+	return t->kind == TY_LONG ? 2 : 1;
+}
+
 static Type *usual_type(Type *a, Type *b) {
-	a = decay_type(a);
-	b = decay_type(b);
-	if (a->kind == TY_LONG || b->kind == TY_LONG) {
-		if (a->is_unsigned || b->is_unsigned) return &ty_ulong;
+	a = promote_type(a);
+	b = promote_type(b);
+	if (!is_integer(a) || !is_integer(b)) {
+		if (a->kind == TY_PTR) return a;
+		if (b->kind == TY_PTR) return b;
 		return &ty_long;
 	}
-	if (a->kind == TY_INT || b->kind == TY_INT) {
-		if (a->is_unsigned || b->is_unsigned) return &ty_uint;
-		return &ty_int;
-	}
-	if (a->is_unsigned || b->is_unsigned) return &ty_uchar;
-	return &ty_char;
+	int ra = type_rank(a);
+	int rb = type_rank(b);
+	if (ra > rb) return a; // long can represent all unsigned int values
+	if (rb > ra) return b;
+	if (a->is_unsigned) return a;
+	if (b->is_unsigned) return b;
+	return a;
 }
 
 static Node *make_binary(int kind, Node *lhs, Node *rhs) {
 	Node *n = new_node(kind, cur_token()->line);
 	n->lhs = lhs;
 	n->rhs = rhs;
+	if (had_error || !lhs || !rhs || !lhs->type || !rhs->type) {
+		n->type = &ty_int;
+		return n;
+	}
 	Type *lt = decay_type(lhs->type);
 	Type *rt = decay_type(rhs->type);
 	switch (kind) {
@@ -725,7 +834,7 @@ static Node *make_binary(int kind, Node *lhs, Node *rhs) {
 		n->type = &ty_int;
 		break;
 	case ND_SHL: case ND_SHR:
-		n->type = lt;
+		n->type = promote_type(lt);
 		break;
 	default:
 		n->type = usual_type(lt, rt);
@@ -751,8 +860,15 @@ static Node *parse_primary(void) {
 	int k = tk();
 	if (k == TK_NUM) {
 		u64 v = cur_token()->val;
+		Type *nt = &ty_int;
+		switch (cur_token()->lit_type) {
+		case LT_UINT: nt = &ty_uint; break;
+		case LT_LONG: nt = &ty_long; break;
+		case LT_ULONG: nt = &ty_ulong; break;
+		default: nt = &ty_int; break;
+		}
 		tok_pos++;
-		return new_num(v, &ty_long);
+		return new_num(v, nt);
 	}
 	if (k == TK_STR) {
 		u64 start = data_len;
@@ -771,9 +887,10 @@ static Node *parse_primary(void) {
 			return new_node(ND_NULL, cur_token()->line);
 		}
 		data_buf[data_len++] = 0;
+		int str_len = (int)(data_len - start);
 		Node *n = new_node(ND_STR, cur_token()->line);
 		n->val = start;
-		n->type = ptr_to(&ty_char);
+		n->type = array_of(&ty_char, str_len);
 		return n;
 	}
 	if (k == TK_LPAREN) {
@@ -888,13 +1005,21 @@ static Node *parse_unary(void) {
 	int line = cur_token()->line;
 	if (tk() == TK_PLUS) {
 		tok_pos++;
-		return parse_unary();
+		Node *child = parse_unary();
+		if (child && child->type && is_integer(child->type) &&
+		    child->type->kind == TY_CHAR) {
+			Node *n = new_node(ND_CAST, line);
+			n->lhs = child;
+			n->type = &ty_int;
+			return n;
+		}
+		return child;
 	}
 	if (tk() == TK_MINUS) {
 		tok_pos++;
 		Node *n = new_node(ND_NEG, line);
 		n->lhs = parse_unary();
-		n->type = decay_type(n->lhs->type);
+		n->type = promote_type(n->lhs->type);
 		return n;
 	}
 	if (tk() == TK_BANG) {
@@ -908,7 +1033,7 @@ static Node *parse_unary(void) {
 		tok_pos++;
 		Node *n = new_node(ND_BITNOT, line);
 		n->lhs = parse_unary();
-		n->type = decay_type(n->lhs->type);
+		n->type = promote_type(n->lhs->type);
 		return n;
 	}
 	if (tk() == TK_STAR) {
@@ -933,7 +1058,7 @@ static Node *parse_unary(void) {
 		}
 		Node *n = new_node(ND_ADDR, line);
 		n->lhs = child;
-		n->type = ptr_to(child->type->kind == TY_ARRAY ? child->type->base : child->type);
+		n->type = ptr_to(child->type);
 		return n;
 	}
 	if (tk() == TK_INC || tk() == TK_DEC) {
@@ -1009,6 +1134,8 @@ static Node *parse_binary(int min_prec) {
 			break;
 		tok_pos++;
 		Node *rhs = parse_binary(prec + 1);
+		if (had_error)
+			return lhs;
 		lhs = make_binary(op, lhs, rhs);
 	}
 	return lhs;
@@ -1208,6 +1335,7 @@ static Node *parse_stmt(void) {
 	if (k == TK_FOR) {
 		tok_pos++;
 		expect(TK_LPAREN, "expected '(' after for");
+		Symbol *saved_locals = local_syms;
 		Node *init = 0;
 		if (tk() == TK_SEMI) {
 			tok_pos++;
@@ -1227,6 +1355,7 @@ static Node *parse_stmt(void) {
 			inc = parse_expr();
 		expect(TK_RPAREN, "expected ')' after for clauses");
 		Node *body = parse_stmt();
+		local_syms = saved_locals;
 		Node *n = new_node(ND_FOR, line);
 		n->lhs = init;
 		n->cond = cond;
@@ -1240,6 +1369,13 @@ static Node *parse_stmt(void) {
 		if (tk() != TK_SEMI)
 			e = parse_expr();
 		expect(TK_SEMI, "expected ';' after return");
+		if (e && cur_func && cur_func->sym && cur_func->sym->ret_type &&
+		    cur_func->sym->ret_type->kind != TY_VOID) {
+			Node *cast = new_node(ND_CAST, line);
+			cast->lhs = e;
+			cast->type = cur_func->sym->ret_type;
+			e = cast;
+		}
 		Node *n = new_node(ND_RETURN, line);
 		n->lhs = e;
 		return n;
@@ -1296,12 +1432,12 @@ static int parse_function(Symbol *sym, Type *ret_type, int line) {
 					pnlen = nt->len;
 				}
 				if (tk() == TK_LBRACKET) {
-					// Array parameter decays to pointer.
+					// Array parameter decays to pointer (adding a level even
+					// when the element type is already a pointer).
 					tok_pos++;
 					if (tk() == TK_NUM) tok_pos++;
 					expect(TK_RBRACKET, "expected ']'");
-					if (pt->kind != TY_PTR)
-						pt = ptr_to(pt);
+					pt = ptr_to(pt);
 				}
 				ptypes[pcount] = pt;
 				pnames[pcount] = pname;
@@ -1344,6 +1480,8 @@ static int parse_function(Symbol *sym, Type *ret_type, int line) {
 	}
 
 	Function *fn = (Function *)cc_arena_alloc(sizeof(Function));
+	if (!fn)
+		return 0;
 	fn->sym = sym;
 	fn->param_count = pcount;
 	fn->is_init = 0;
@@ -1451,6 +1589,8 @@ static void parse_program(void) {
 
 	// Build synthetic __init function from global initializers.
 	Function *initf = (Function *)cc_arena_alloc(sizeof(Function));
+	if (!initf)
+		return;
 	initf->sym = init_sym;
 	initf->is_init = 1;
 	initf->body = new_node(ND_BLOCK, 0);
@@ -1544,11 +1684,24 @@ static void emit_load_from_rax(Type *t) {
 		emit_bytes((const u8 *)"\x48\x8b\x00", 3);
 	}
 }
+// Normalize the value in RAX to the canonical 64-bit representation of type t
+// (sign-extended for signed types, zero-extended for unsigned types).
+static void emit_normalize_rax(Type *t) {
+	if (!t) return;
+	if (t->kind == TY_CHAR) {
+		if (t->is_unsigned) emit_bytes((const u8 *)"\x0f\xb6\xc0", 3);
+		else emit_bytes((const u8 *)"\x48\x0f\xbe\xc0", 4);
+	} else if (t->kind == TY_INT) {
+		if (t->is_unsigned) emit_bytes((const u8 *)"\x89\xc0", 2);
+		else emit_bytes((const u8 *)"\x48\x63\xc0", 3);
+	}
+}
 // Store value in RAX through address in RDI.
 static void emit_store_to_rdi(Type *t) {
 	if (t->kind == TY_CHAR) emit_bytes((const u8 *)"\x88\x07", 2);
 	else if (t->kind == TY_INT) emit_bytes((const u8 *)"\x89\x07", 2);
 	else emit_bytes((const u8 *)"\x48\x89\x07", 3);
+	emit_normalize_rax(t);
 }
 // Store value in RAX to local [rbp - off].
 static void emit_store_to_local(Type *t, int off) {
@@ -1650,6 +1803,22 @@ static void emit_scale_rax(int size) {
 	}
 }
 
+static int builtin_arity(int builtin) {
+	switch (builtin) {
+	case BI_B_INPUT: return 0;
+	case BI_B_OUTPUT: return 2;
+	case BI_B_NET_TX: return 3;
+	case BI_B_NET_RX: return 2;
+	case BI_B_NVS_READ: return 4;
+	case BI_B_NVS_WRITE: return 4;
+	case BI_B_SYSTEM: return 3;
+	case BI_PUTS: return 1;
+	case BI_PUTCHAR: return 1;
+	case BI_STRLEN: return 1;
+	default: return -1;
+	}
+}
+
 static void gen_call(Node *n) {
 	Symbol *fn = n->sym;
 	Node *args[CC_MAX_ARGS];
@@ -1660,6 +1829,13 @@ static void gen_call(Node *n) {
 			return;
 		}
 		args[argc++] = a;
+	}
+	if (fn->is_builtin) {
+		int want = builtin_arity(fn->builtin);
+		if (want < 0 || argc != want) {
+			set_error_line(cur_token()->line, "incorrect number of builtin arguments");
+			return;
+		}
 	}
 	// Evaluate arguments right-to-left and push them.
 	for (int i = argc - 1; i >= 0; i--) {
@@ -1681,12 +1857,17 @@ static void gen_call(Node *n) {
 		emit_bytes((const u8 *)"\xff\x10", 2); // call qword ptr [rax]
 		emit_bytes((const u8 *)"\x0f\xb6\xc0", 3); // movzx eax, al
 		break;
-	case BI_B_OUTPUT:
+	case BI_B_OUTPUT: {
 		emit8(0x5E); // pop rsi
 		emit8(0x59); // pop rcx
+		int skip_lbl = new_label();
+		emit_bytes((const u8 *)"\x48\x85\xc9", 3); // test rcx, rcx
+		emit_jcc_label(0x84, skip_lbl); // skip zero-length output
 		emit_mov_r64_imm64(0, 0x100018ULL);
 		emit_bytes((const u8 *)"\xff\x10", 2);
+		bind_label(skip_lbl);
 		break;
+	}
 	case BI_B_NET_TX:
 		emit8(0x5E); // rsi
 		emit8(0x59); // rcx
@@ -1765,8 +1946,8 @@ static void gen_call(Node *n) {
 		emit_bytes((const u8 *)"\xb9\x01\x00\x00\x00", 5);
 		emit_mov_r64_imm64(0, 0x100018ULL);
 		emit_bytes((const u8 *)"\xff\x10", 2);
+		emit_bytes((const u8 *)"\x0f\xb6\x04\x24", 4); // movzx eax, byte [rsp]
 		emit_bytes((const u8 *)"\x48\x83\xc4\x08", 4);
-		emit_xor_eax();
 		break;
 	case BI_STRLEN: {
 		emit8(0x5E); // pop rsi
@@ -1814,10 +1995,12 @@ static void gen_expr(Node *n) {
 	case ND_NEG:
 		gen_expr(n->lhs);
 		emit_bytes((const u8 *)"\x48\xf7\xd8", 3); // neg rax
+		emit_normalize_rax(n->type);
 		break;
 	case ND_BITNOT:
 		gen_expr(n->lhs);
 		emit_bytes((const u8 *)"\x48\xf7\xd0", 3); // not rax
+		emit_normalize_rax(n->type);
 		break;
 	case ND_NOT:
 		gen_expr(n->lhs);
@@ -1827,13 +2010,7 @@ static void gen_expr(Node *n) {
 		break;
 	case ND_CAST:
 		gen_expr(n->lhs);
-		if (n->type->kind == TY_CHAR) {
-			if (n->type->is_unsigned) emit_bytes((const u8 *)"\x0f\xb6\xc0", 3);
-			else emit_bytes((const u8 *)"\x48\x0f\xbe\xc0", 4);
-		} else if (n->type->kind == TY_INT) {
-			if (n->type->is_unsigned) emit_bytes((const u8 *)"\x89\xc0", 2);
-			else emit_bytes((const u8 *)"\x48\x63\xc0", 3);
-		}
+		emit_normalize_rax(n->type);
 		break;
 	case ND_COMMA:
 		gen_expr(n->lhs);
@@ -1846,9 +2023,11 @@ static void gen_expr(Node *n) {
 		emit_test_rax();
 		emit_jcc_label(0x84, else_lbl);
 		gen_expr(n->lhs);
+		emit_normalize_rax(n->type);
 		emit_jmp_label(end_lbl);
 		bind_label(else_lbl);
 		gen_expr(n->rhs);
+		emit_normalize_rax(n->type);
 		bind_label(end_lbl);
 		break;
 	}
@@ -1916,20 +2095,24 @@ static void gen_expr(Node *n) {
 				emit_bytes((const u8 *)"\x48\x99", 2); // cqo
 				emit_bytes((const u8 *)"\x48\xf7\xf9", 3); // idiv rcx
 			}
-		} else {
+		} else if (n->kind == ND_SUB && lp) {
+			// Pointer minus integer.
 			gen_expr(n->lhs);
 			emit8(0x50);
 			gen_expr(n->rhs);
-			if (n->kind == ND_SUB && lp) {
-				// handled below (pointer minus integer)
-				emit_scale_rax(lt->base ? lt->base->size : 1);
-				emit8(0x5F);
-				emit_bytes((const u8 *)"\x48\x29\xc7", 3);
-				emit_bytes((const u8 *)"\x48\x89\xf8", 3);
-			} else {
-				emit8(0x5F);
-				emit_binary_op(n->kind, n->type);
-			}
+			emit_scale_rax(lt->base ? lt->base->size : 1);
+			emit8(0x5F);
+			emit_bytes((const u8 *)"\x48\x29\xc7", 3);
+			emit_bytes((const u8 *)"\x48\x89\xf8", 3);
+		} else {
+			gen_expr(n->lhs);
+			emit_normalize_rax(n->type);
+			emit8(0x50);
+			gen_expr(n->rhs);
+			emit_normalize_rax(n->type);
+			emit8(0x5F);
+			emit_binary_op(n->kind, n->type);
+			emit_normalize_rax(n->type);
 		}
 		break;
 	}
@@ -1937,18 +2120,32 @@ static void gen_expr(Node *n) {
 	case ND_BITAND: case ND_BITOR: case ND_BITXOR:
 	case ND_SHL: case ND_SHR:
 		gen_expr(n->lhs);
+		emit_normalize_rax(n->type);
 		emit8(0x50);
 		gen_expr(n->rhs);
+		if (n->kind != ND_SHL && n->kind != ND_SHR)
+			emit_normalize_rax(n->type);
 		emit8(0x5F);
 		emit_binary_op(n->kind, n->type);
+		emit_normalize_rax(n->type);
 		break;
 	case ND_EQ: case ND_NE: case ND_LT: case ND_LE: case ND_GT: case ND_GE: {
 		Type *lt = decay_type(n->lhs->type);
 		Type *rt = decay_type(n->rhs->type);
-		int uns = is_ptr_like(lt) || is_ptr_like(rt) || lt->is_unsigned || rt->is_unsigned;
+		Type *ct;
+		int uns;
+		if (is_ptr_like(lt) || is_ptr_like(rt)) {
+			ct = is_ptr_like(lt) ? lt : rt;
+			uns = 1;
+		} else {
+			ct = usual_type(lt, rt);
+			uns = ct->is_unsigned;
+		}
 		gen_expr(n->lhs);
+		emit_normalize_rax(ct);
 		emit8(0x50);
 		gen_expr(n->rhs);
+		emit_normalize_rax(ct);
 		emit8(0x5F);
 		emit_bytes((const u8 *)"\x48\x39\xc7", 3); // cmp rdi, rax
 		int cc = 0x94;
@@ -1972,13 +2169,25 @@ static void gen_expr(Node *n) {
 		} else {
 			Type *lt = n->lhs->type;
 			int op = (int)n->val;
+			int ptr_arith = is_ptr_like(lt) && (op == ND_ADD || op == ND_SUB);
+			Type *op_type = lt;
+			if (!ptr_arith) {
+				if (op == ND_SHL || op == ND_SHR)
+					op_type = promote_type(lt);
+				else
+					op_type = usual_type(lt, n->rhs->type);
+			}
 			gen_addr(n->lhs);
 			emit8(0x50); // addr
 			emit_load_from_rax(lt); // old value
+			if (!ptr_arith)
+				emit_normalize_rax(op_type);
 			emit8(0x50); // old
 			gen_expr(n->rhs); // rhs
-			if (is_ptr_like(lt) && (op == ND_ADD || op == ND_SUB))
+			if (ptr_arith)
 				emit_scale_rax(lt->base ? lt->base->size : 1);
+			else if (op != ND_SHL && op != ND_SHR)
+				emit_normalize_rax(op_type);
 			emit8(0x5F); // old in rdi
 			if (op == ND_ADD) {
 				emit_bytes((const u8 *)"\x48\x01\xf8", 3);
@@ -1986,7 +2195,7 @@ static void gen_expr(Node *n) {
 				emit_bytes((const u8 *)"\x48\x29\xc7", 3);
 				emit_bytes((const u8 *)"\x48\x89\xf8", 3);
 			} else {
-				emit_binary_op(op, lt);
+				emit_binary_op(op, op_type);
 			}
 			emit8(0x5F); // addr
 			emit_store_to_rdi(lt);
@@ -2057,35 +2266,39 @@ static void gen_stmt(Node *n) {
 		break;
 	}
 	case ND_WHILE: {
+		if (loop_depth >= CC_MAX_LOOPS) {
+			set_error_line(cur_token()->line, "loop nesting too deep");
+			break;
+		}
 		int begin_lbl = new_label();
 		int end_lbl = new_label();
 		bind_label(begin_lbl);
 		gen_expr(n->cond);
 		emit_test_rax();
 		emit_jcc_label(0x84, end_lbl);
-		if (loop_depth < CC_MAX_LOOPS) {
-			loop_break[loop_depth] = end_lbl;
-			loop_continue[loop_depth] = begin_lbl;
-			loop_depth++;
-		}
+		loop_break[loop_depth] = end_lbl;
+		loop_continue[loop_depth] = begin_lbl;
+		loop_depth++;
 		gen_stmt(n->body);
-		if (loop_depth > 0) loop_depth--;
+		loop_depth--;
 		emit_jmp_label(begin_lbl);
 		bind_label(end_lbl);
 		break;
 	}
 	case ND_DO: {
+		if (loop_depth >= CC_MAX_LOOPS) {
+			set_error_line(cur_token()->line, "loop nesting too deep");
+			break;
+		}
 		int begin_lbl = new_label();
 		int cond_lbl = new_label();
 		int end_lbl = new_label();
 		bind_label(begin_lbl);
-		if (loop_depth < CC_MAX_LOOPS) {
-			loop_break[loop_depth] = end_lbl;
-			loop_continue[loop_depth] = cond_lbl;
-			loop_depth++;
-		}
+		loop_break[loop_depth] = end_lbl;
+		loop_continue[loop_depth] = cond_lbl;
+		loop_depth++;
 		gen_stmt(n->body);
-		if (loop_depth > 0) loop_depth--;
+		loop_depth--;
 		bind_label(cond_lbl);
 		gen_expr(n->cond);
 		emit_test_rax();
@@ -2094,6 +2307,10 @@ static void gen_stmt(Node *n) {
 		break;
 	}
 	case ND_FOR: {
+		if (loop_depth >= CC_MAX_LOOPS) {
+			set_error_line(cur_token()->line, "loop nesting too deep");
+			break;
+		}
 		int cond_lbl = new_label();
 		int inc_lbl = new_label();
 		int end_lbl = new_label();
@@ -2104,13 +2321,11 @@ static void gen_stmt(Node *n) {
 			emit_test_rax();
 			emit_jcc_label(0x84, end_lbl);
 		}
-		if (loop_depth < CC_MAX_LOOPS) {
-			loop_break[loop_depth] = end_lbl;
-			loop_continue[loop_depth] = inc_lbl;
-			loop_depth++;
-		}
+		loop_break[loop_depth] = end_lbl;
+		loop_continue[loop_depth] = inc_lbl;
+		loop_depth++;
 		gen_stmt(n->body);
-		if (loop_depth > 0) loop_depth--;
+		loop_depth--;
 		bind_label(inc_lbl);
 		if (n->rhs) gen_expr(n->rhs);
 		emit_jmp_label(cond_lbl);

@@ -12,29 +12,28 @@ static char source[MAX_SOURCE];
 static u8 output[MAX_OUTPUT];
 
 static void make_output_name(const char *src, char *dst, u64 cap) {
+	if (cap < 5) {
+		if (cap)
+			dst[0] = 0;
+		return;
+	}
 	u64 len = strlen(src);
-	u64 i = 0;
-	while (src[i] && i + 1 < cap) {
-		dst[i] = src[i];
-		i++;
-	}
-	dst[i] = 0;
+	u64 base_len = len;
 	// If source ends in ".c", replace the extension with ".app".
-	if (len >= 2 && src[len - 2] == '.' && src[len - 1] == 'c') {
-		if (i + 3 < cap) {
-			dst[i - 2] = '.';
-			dst[i - 1] = 'a';
-			dst[i] = 'p';
-			dst[i + 1] = 'p';
-			dst[i + 2] = 0;
-		}
-	} else if (i + 4 < cap) {
-		dst[i++] = '.';
-		dst[i++] = 'a';
-		dst[i++] = 'p';
-		dst[i++] = 'p';
-		dst[i] = 0;
-	}
+	if (len >= 2 && src[len - 2] == '.' && src[len - 1] == 'c')
+		base_len = len - 2;
+	// Always reserve room for ".app" and the terminating NUL.
+	u64 max_base = cap - 5;
+	if (base_len > max_base)
+		base_len = max_base;
+	u64 i;
+	for (i = 0; i < base_len; i++)
+		dst[i] = src[i];
+	dst[base_len] = '.';
+	dst[base_len + 1] = 'a';
+	dst[base_len + 2] = 'p';
+	dst[base_len + 3] = 'p';
+	dst[base_len + 4] = 0;
 }
 
 int main(void) {

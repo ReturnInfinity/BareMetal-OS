@@ -105,6 +105,12 @@ int main(int argc, char **argv) {
 	CHECK(bmfs_read("bmfs_test.txt", buf, sizeof(buf), &out_len) == BMFS_OK &&
 	      out_len == strlen(msg) && memcmp(buf, msg, out_len) == 0, "recreated contents match");
 
+	// Oversized sizes must be rejected before narrowing the block count.
+	CHECK(bmfs_write("too_big.bin", msg, 1ULL << 53) == BMFS_ERR_TOO_BIG,
+	      "reject size that would overflow block count");
+	CHECK(bmfs_write("too_big.bin", msg, (u64)BMFS_BLOCK_SIZE * (BMFS_VOLUME_BLOCKS - 1)) == BMFS_ERR_TOO_BIG,
+	      "reject size larger than volume data capacity");
+
 	// Invalid names and missing files.
 	CHECK(bmfs_write("", msg, 1) == BMFS_ERR_INVALID, "reject empty name");
 	CHECK(bmfs_write("12345678901234567890123456789012", msg, 1) == BMFS_ERR_INVALID, "reject >31 char name");

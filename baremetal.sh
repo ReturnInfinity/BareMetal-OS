@@ -247,8 +247,13 @@ function build_tools {
 	if [ "$(uname)" = "Darwin" ]; then
 		return
 	fi
-	if [ -x "$EXEC_DIR/tools/build.sh" ]; then
-		"$EXEC_DIR/tools/build.sh" "$OUTPUT_DIR"
+	if [ ! -x "$EXEC_DIR/tools/build.sh" ]; then
+		echo "tools/build.sh is missing or not executable" >&2
+		exit 1
+	fi
+	if ! BMFS_SIZE="$BMFS_SIZE" "$EXEC_DIR/tools/build.sh" "$OUTPUT_DIR"; then
+		echo "FAILED" >&2
+		exit 1
 	fi
 }
 

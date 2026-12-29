@@ -28,9 +28,14 @@ int main(int argc, char **argv) {
 		return 1;
 	}
 	FILE *o = fopen(argv[2], "wb");
-	if (!o) { perror("open output"); return 2; }
-	fwrite(out, 1, (size_t)out_len, o);
-	fclose(o);
+	if (!o) { perror("open output"); free(src); free(out); return 2; }
+	size_t written = fwrite(out, 1, (size_t)out_len, o);
+	int close_rc = fclose(o);
+	if (written != (size_t)out_len || close_rc != 0) {
+		fprintf(stderr, "failed to write %s\n", argv[2]);
+		free(src); free(out);
+		return 2;
+	}
 	printf("wrote %s (%llu bytes)\n", argv[2], (unsigned long long)out_len);
 	free(src); free(out);
 	return 0;
